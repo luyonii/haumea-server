@@ -17,17 +17,17 @@ import (
 	"github.com/secblind/server/pkg/crypto"
 )
 
-// bindSalt48 builds the
-//   running_digest(32)||LE32(anti_debug)||LE32(anti_hook)||LE32(tool_detect)||LE32(anti_vm)
+// bindSalt44 builds the
+//   running_digest(32)||LE32(anti_debug)||LE32(anti_hook)||LE32(tool_detect)
 // suffix the client appends to the /auth/login HKDF salt. Mirrors
 // buildBinaryBindSalt in cmd/server/main.go and the C++ client (auth.cpp).
-func bindSalt48(digest []byte, ad, ah, td, av uint32) []byte {
-	b := make([]byte, 48)
+// anti_vm is deliberately not bound — it is a heartbeat WARN only.
+func bindSalt44(digest []byte, ad, ah, td uint32) []byte {
+	b := make([]byte, 44)
 	copy(b[0:32], digest)
 	binary.LittleEndian.PutUint32(b[32:36], ad)
 	binary.LittleEndian.PutUint32(b[36:40], ah)
 	binary.LittleEndian.PutUint32(b[40:44], td)
-	binary.LittleEndian.PutUint32(b[44:48], av)
 	return b
 }
 
@@ -51,18 +51,19 @@ func loginMAC(licenseKey, hwid string, nonce, bind []byte) []byte {
 
 // TestBinaryBind_WrongDigestDivergesKey is a pure unit test (no PG/Redis): it
 // proves that a one-bit change in ANY of the 32 running-digest bytes — or in any
-// of the four anti-analysis detection masks — makes the derived key, and
+// of the three bound anti-analysis detection masks — makes the derived key, and
 // therefore the challenge_response the server verifies, diverge. So a mismatched
 // binary (a runtime .text patch that perturbs any code-integrity sample) OR a
 // client running in a detected environment (non-zero mask) cannot produce an
-// accepted MAC (audit #1/#10, Fix B).
+// accepted MAC (audit #1/#10, Fix B). anti_vm is no longer bound, so it
+// deliberately does NOT diverge the key — it is a heartbeat WARN only.
 func TestBinaryBind_WrongDigestDivergesKey(t *testing.T) {
 	hwid := strings.Repeat("ab", 32)
 	nonce, _ := crypto.RandBytes(32)
 
-	// Baseline reference machine: clean binary digest, all four masks zero.
+	// Baseline reference machine: clean binary digest, all three masks zero.
 	digest := digest32(0x10)
-	good := bindSalt48(digest, 0, 0, 0, 0)
+	good := bindSalt44(digest, 0, 0, 0)
 	expected := loginMAC("LICENSE-KEY-TEST", hwid, nonce, good)
 
 	// A single flipped bit in EACH of the 32 digest bytes must diverge the MAC.
@@ -70,23 +71,22 @@ func TestBinaryBind_WrongDigestDivergesKey(t *testing.T) {
 		bad := make([]byte, 32)
 		copy(bad, digest)
 		bad[i] ^= 0x01
-		if crypto.Equal(loginMAC("LICENSE-KEY-TEST", hwid, nonce, bindSalt48(bad, 0, 0, 0, 0)), expected) {
+		if crypto.Equal(loginMAC("LICENSE-KEY-TEST", hwid, nonce, bindSalt44(bad, 0, 0, 0)), expected) {
 			t.Fatalf("flipped digest byte %d produced an accepted MAC", i)
 		}
 	}
 
-	// Each of the four detection masks still diverges exactly as before.
+	// Each of the three bound detection masks still diverges exactly as before.
 	masks := []struct {
-		name           string
-		ad, ah, td, av uint32
+		name       string
+		ad, ah, td uint32
 	}{
-		{"anti_debug_mask", 1, 0, 0, 0},
-		{"anti_hook_mask", 0, 1, 0, 0},
-		{"tool_detect_mask", 0, 0, 1, 0},
-		{"anti_vm_mask", 0, 0, 0, 1},
+		{"anti_debug_mask", 1, 0, 0},
+		{"anti_hook_mask", 0, 1, 0},
+		{"tool_detect_mask", 0, 0, 1},
 	}
 	for _, m := range masks {
-		if crypto.Equal(loginMAC("LICENSE-KEY-TEST", hwid, nonce, bindSalt48(digest, m.ad, m.ah, m.td, m.av)), expected) {
+		if crypto.Equal(loginMAC("LICENSE-KEY-TEST", hwid, nonce, bindSalt44(digest, m.ad, m.ah, m.td)), expected) {
 			t.Fatalf("divergent %s produced an accepted MAC", m.name)
 		}
 	}
@@ -122,7 +122,7 @@ func TestLogin_WrongBinaryBindRejected(t *testing.T) {
 		SessionTTL:     15 * time.Minute,
 		HWIDCooldown:   30 * 24 * time.Hour,
 		RatePerIP:      100000, RatePerHWID: 100000,
-		BinaryBindSalt: bindSalt48(digest, 0, 0, 0, 0),
+		BinaryBindSalt: bindSalt44(digest, 0, 0, 0),
 	}}
 
 	key := "bind-test-" + strconv.FormatInt(time.Now().UnixNano(), 36)
@@ -151,17 +151,17 @@ func TestLogin_WrongBinaryBindRejected(t *testing.T) {
 		return w.Code
 	}
 
-	if code := call(strings.Repeat("ab", 32), bindSalt48(digest, 0, 0, 0, 0)); code != http.StatusOK {
+	if code := call(strings.Repeat("ab", 32), bindSalt44(digest, 0, 0, 0)); code != http.StatusOK {
 		t.Fatalf("matching bind: status=%d want 200", code)
 	}
 	badDigest := make([]byte, 32)
 	copy(badDigest, digest)
 	badDigest[0] ^= 0x01 // one flipped bit = a perturbed code-integrity sample
-	if code := call(strings.Repeat("cd", 32), bindSalt48(badDigest, 0, 0, 0, 0)); code != http.StatusUnauthorized {
+	if code := call(strings.Repeat("cd", 32), bindSalt44(badDigest, 0, 0, 0)); code != http.StatusUnauthorized {
 		t.Fatalf("wrong digest: status=%d want 401", code)
 	}
 	// A detected environment (non-zero anti_debug mask) must also be rejected.
-	if code := call(strings.Repeat("ef", 32), bindSalt48(digest, 1, 0, 0, 0)); code != http.StatusUnauthorized {
+	if code := call(strings.Repeat("ef", 32), bindSalt44(digest, 1, 0, 0)); code != http.StatusUnauthorized {
 		t.Fatalf("detected env (anti_debug mask): status=%d want 401", code)
 	}
 }

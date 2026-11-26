@@ -111,7 +111,7 @@ static bool hkdf_sha256(const uint8_t* ikm,  size_t ikm_len,
 auth_result authenticate(const std::string& license_key, const std::string& hwid,
                          const uint8_t running_digest[32],
                          uint32_t anti_debug_mask, uint32_t anti_hook_mask,
-                         uint32_t tool_detect_mask, uint32_t anti_vm_mask) {
+                         uint32_t tool_detect_mask) {
     auth_result result{};
 
     // --- Step 1: request challenge ---
@@ -142,18 +142,19 @@ auth_result authenticate(const std::string& license_key, const std::string& hwid
     auto nonce = base64::decode(challenge_b64);
 
     // salt = hwid_bytes || "SecBlind_HKDF_v1" || running_digest(32)
-    //        || LE32(anti_debug) || LE32(anti_hook) || LE32(tool_detect) || LE32(anti_vm)
-    // The trailing 48 bytes bind the client's own code integrity (the 32-byte
-    // interleaved multi-sample running digest) AND its raw anti-analysis
+    //        || LE32(anti_debug) || LE32(anti_hook) || LE32(tool_detect)
+    // The trailing 44 bytes bind the client's own code integrity (the 32-byte
+    // interleaved multi-sample running digest) AND three of its raw anti-analysis
     // detection masks into the key: a divergent binary or a client running in a
     // detected environment derives a different key and the server rejects login
-    // (audit #1/#10, Fix B).
+    // (audit #1/#10, Fix B). anti_vm is deliberately excluded (dev/VBS host false
+    // positive) and only reported as a heartbeat WARN.
     auto salt_fixed = OBF("SecBlind_HKDF_v1");
     std::vector<uint8_t> salt;
     salt.insert(salt.end(), hwid.begin(), hwid.end());
     salt.insert(salt.end(), salt_fixed.c_str(),
                 salt_fixed.c_str() + salt_fixed.size());
-    uint8_t bind[48];
+    uint8_t bind[44];
     for (int i = 0; i < 32; ++i) bind[i] = running_digest[i];
     auto put_le32 = [&bind](int off, uint32_t v) {
         bind[off + 0] = static_cast<uint8_t>(v);
@@ -164,10 +165,9 @@ auth_result authenticate(const std::string& license_key, const std::string& hwid
     put_le32(32, anti_debug_mask);
     put_le32(36, anti_hook_mask);
     put_le32(40, tool_detect_mask);
-    put_le32(44, anti_vm_mask);
-    salt.insert(salt.end(), bind, bind + 48);
+    salt.insert(salt.end(), bind, bind + 44);
 
-    // derived_key = HKDF-SHA256(IKM=license_key, salt=hwid||fixed||running_digest(32)||4×LE32(masks))
+    // derived_key = HKDF-SHA256(IKM=license_key, salt=hwid||fixed||running_digest(32)||3×LE32(masks))
     uint8_t derived_key[32]{};
     if (!hkdf_sha256(
             reinterpret_cast<const uint8_t*>(license_key.data()), license_key.size(),

@@ -37,17 +37,21 @@ struct auth_result {
 // diverges, the challenge HMAC fails to verify, and login is rejected — no
 // isolated boolean gate to patch.
 //
-// anti_debug_mask / anti_hook_mask / tool_detect_mask / anti_vm_mask are the raw
-// detection bitmasks captured by sentinel::scan BEFORE the local abort gate
-// (audit #1). They are folded into the same salt so a runtime bypass of the
-// local gate (NOP the jne / zero the registers) is no longer sufficient: unless
-// the attacker also forces every mask back to the server's expected baseline
+// anti_debug_mask / anti_hook_mask / tool_detect_mask are the raw detection
+// bitmasks captured by sentinel::scan BEFORE the local abort gate (audit #1).
+// They are folded into the same salt so a runtime bypass of the local gate
+// (NOP the jne / zero the registers) is no longer sufficient: unless the
+// attacker also forces every mask back to the server's expected baseline
 // (normally all-zero), derived_key diverges and login is rejected. The local
 // gate stays as defense-in-depth but is no longer the security boundary.
+// anti_vm is NOT in the salt: it false-positives on legit dev/VBS hosts, so it
+// stays boot-scanned and reported to the server as a heartbeat WARN only (see
+// sentinel::scan / monitor_proc, WARN_ANTIVM_MASK). The last 44 salt bytes are
+// digest(32) || LE32(anti_debug) || LE32(anti_hook) || LE32(tool_detect).
 auth_result authenticate(const std::string& license_key, const std::string& hwid,
                          const uint8_t running_digest[32],
                          uint32_t anti_debug_mask, uint32_t anti_hook_mask,
-                         uint32_t tool_detect_mask, uint32_t anti_vm_mask);
+                         uint32_t tool_detect_mask);
 
 // Zeros session_key and clears all fields.
 void clear_session(session_info& info);

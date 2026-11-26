@@ -110,6 +110,22 @@ int wmain(int argc, wchar_t* argv[]) {
         return 0;
     }
 
+    // Diagnostic helper: run sentinel::scan once and print the four raw masks
+    // the client folds into the HKDF salt. Use when /auth/login returns
+    // invalid_credentials on the dev's own box so the operator can discover
+    // which detector fires and update SECBLIND_EXPECTED_*_MASK accordingly
+    // (or fix a false positive). Does not perform auth, heartbeat, or any
+    // network I/O.
+    if (argc >= 2 && argv && argv[1] && wcscmp(argv[1], L"--print-masks") == 0) {
+        sentinel::report rpt{};
+        (void)sentinel::scan(rpt);
+        printf("SECBLIND_EXPECTED_ANTI_DEBUG_MASK=%08x\n",  rpt.anti_debug);
+        printf("SECBLIND_EXPECTED_ANTI_HOOK_MASK=%08x\n",   rpt.anti_hook);
+        printf("SECBLIND_EXPECTED_TOOL_DETECT_MASK=%08x\n", rpt.tool_mask);
+        printf("SECBLIND_EXPECTED_ANTI_VM_MASK=%08x\n",     rpt.anti_vm);
+        return 0;
+    }
+
     uint32_t crc_baseline  = anti_tamper::text_section_crc32();
     uint32_t code_baseline = canary::code_fingerprint();
 
@@ -208,7 +224,7 @@ int wmain(int argc, wchar_t* argv[]) {
     SB_MIX_SAMPLE(running_digest, 4);
     auto result = auth::authenticate(license_key, id, running_digest,
                                      rpt.anti_debug, rpt.anti_hook,
-                                     rpt.tool_mask, rpt.anti_vm);
+                                     rpt.tool_mask);
 #undef SB_MIX_SAMPLE
 
     // Scrub license key

@@ -37,11 +37,13 @@ type Config struct {
 	MasterSecret      []byte // 32+ bytes
 	// BinaryBindSalt is appended to the /auth/login HKDF salt after hwid and the
 	// fixed "SecBlind_HKDF_v1" literal. It is running_digest(32) ||
-	// 4×LE32(detection_mask) = exactly 48 bytes, built from the
-	// SECBLIND_EXPECTED_RUNNING_DIGEST + four SECBLIND_EXPECTED_*_MASK envs at
-	// startup (fail-closed if unset). A client whose binary diverges from this
-	// baseline derives a different key and fails the challenge HMAC. Nil in unit
-	// tests that do not exercise the binding (append of nil is a no-op).
+	// 3×LE32(detection_mask) = exactly 44 bytes, built from the
+	// SECBLIND_EXPECTED_RUNNING_DIGEST + three SECBLIND_EXPECTED_*_MASK envs
+	// (anti_debug/anti_hook/tool_detect) at startup (fail-closed if unset).
+	// anti_vm is deliberately excluded (dev/VBS host false positive) and stays a
+	// heartbeat WARN only. A client whose binary diverges from this baseline
+	// derives a different key and fails the challenge HMAC. Nil in unit tests
+	// that do not exercise the binding (append of nil is a no-op).
 	BinaryBindSalt    []byte
 	SessionTTL        time.Duration
 	HeartbeatInterval int

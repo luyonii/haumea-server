@@ -114,15 +114,16 @@ func parseMaskEnv(name, v string) (uint32, error) {
 }
 
 // buildBinaryBindSalt turns the expected-binary-integrity env values into the
-// 48-byte salt suffix:
-//   running_digest (32) || LE32(anti_debug) || LE32(anti_hook)
-//   || LE32(tool_detect) || LE32(anti_vm)
+// 44-byte salt suffix:
+//   running_digest (32) || LE32(anti_debug) || LE32(anti_hook) || LE32(tool_detect)
 // All are required: an empty value is a hard startup error (fail closed),
 // matching the secret-resolution policy. digestHex is 64 hex chars — the
 // 32-byte interleaved multi-sample code-integrity running digest emitted by
 // `Project1.exe --print-baseline` on a clean reference machine (audit #1 Fix B).
-// adHex/ahHex/tdHex/avHex are each 8 hex chars (uint32), normally 00000000.
-func buildBinaryBindSalt(digestHex, adHex, ahHex, tdHex, avHex string) ([]byte, error) {
+// adHex/ahHex/tdHex are each 8 hex chars (uint32), normally 00000000. anti_vm is
+// deliberately NOT bound (dev/VBS host false positive); it stays a heartbeat
+// WARN only (see handleHeartbeat / warnSentinelMask).
+func buildBinaryBindSalt(digestHex, adHex, ahHex, tdHex string) ([]byte, error) {
 	digestHex = strings.TrimSpace(digestHex)
 	if digestHex == "" {
 		return nil, fmt.Errorf("SECBLIND_EXPECTED_RUNNING_DIGEST is unset or empty")
@@ -146,16 +147,11 @@ func buildBinaryBindSalt(digestHex, adHex, ahHex, tdHex, avHex string) ([]byte, 
 	if err != nil {
 		return nil, err
 	}
-	av, err := parseMaskEnv("SECBLIND_EXPECTED_ANTI_VM_MASK", avHex)
-	if err != nil {
-		return nil, err
-	}
-	b := make([]byte, 48)
+	b := make([]byte, 44)
 	copy(b[0:32], digest)
 	binary.LittleEndian.PutUint32(b[32:36], ad)
 	binary.LittleEndian.PutUint32(b[36:40], ah)
 	binary.LittleEndian.PutUint32(b[40:44], td)
-	binary.LittleEndian.PutUint32(b[44:48], av)
 	return b, nil
 }
 
@@ -219,18 +215,18 @@ func main() {
 	}
 
 	// Binary-integrity + detection binding (audit item #1/#10, Fix B). The
-	// expected interleaved multi-sample code-integrity running digest and the
-	// four anti-analysis detection masks of the shipped client are folded into
-	// the /auth/login HKDF salt. Fail closed: all five must be present at
-	// startup, or a mismatched / detected client could still authenticate. On a
-	// legit machine the masks are all zero; the digest comes from
-	// `Project1.exe --print-baseline` on the reference machine.
+	// expected interleaved multi-sample code-integrity running digest and three
+	// anti-analysis detection masks of the shipped client are folded into the
+	// /auth/login HKDF salt. Fail closed: all four must be present at startup, or
+	// a mismatched / detected client could still authenticate. On a legit machine
+	// the masks are all zero; the digest comes from `Project1.exe
+	// --print-baseline` on the reference machine. anti_vm is NOT bound (dev/VBS
+	// host false positive); it stays a heartbeat WARN only (handleHeartbeat).
 	bindSalt, err := buildBinaryBindSalt(
 		os.Getenv("SECBLIND_EXPECTED_RUNNING_DIGEST"),
 		os.Getenv("SECBLIND_EXPECTED_ANTI_DEBUG_MASK"),
 		os.Getenv("SECBLIND_EXPECTED_ANTI_HOOK_MASK"),
-		os.Getenv("SECBLIND_EXPECTED_TOOL_DETECT_MASK"),
-		os.Getenv("SECBLIND_EXPECTED_ANTI_VM_MASK"))
+		os.Getenv("SECBLIND_EXPECTED_TOOL_DETECT_MASK"))
 	if err != nil {
 		logger.Fatalf("binary bind: %v", err)
 	}

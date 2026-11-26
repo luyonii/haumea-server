@@ -67,7 +67,7 @@ is almost always flagged by AV.
 
 ## Server bind baseline (audit #1/#10)
 
-Before deploying the server against a new client build, set **all five**
+Before deploying the server against a new client build, set **all four**
 `SECBLIND_EXPECTED_*` envs (the server fails closed at startup if any is empty).
 They are folded into the `/auth/login` HKDF salt; see SERVER_SPEC.md `/auth/login`.
 
@@ -77,7 +77,10 @@ They are folded into the `/auth/login` HKDF salt; see SERVER_SPEC.md `/auth/logi
 | `SECBLIND_EXPECTED_ANTI_DEBUG_MASK` | `00000000` | clean reference machine (no debugger) |
 | `SECBLIND_EXPECTED_ANTI_HOOK_MASK` | `00000000` | clean reference machine (no API hooks) |
 | `SECBLIND_EXPECTED_TOOL_DETECT_MASK` | `00000000` | clean reference machine (no analysis tools) |
-| `SECBLIND_EXPECTED_ANTI_VM_MASK` | `00000000` | bare-metal reference machine |
+
+`SECBLIND_EXPECTED_ANTI_VM_MASK` is **no longer used** — `anti_vm` was removed
+from the HKDF salt (it false-positives on dev / Hyper-V / VBS hosts). It stays
+boot-scanned and reported as a heartbeat WARN only; do not set this env.
 
 To get the running digest, run the **shipped** binary once on a clean reference
 machine and copy the printed line verbatim into the server environment:
@@ -91,14 +94,14 @@ This runs only the code-integrity sampling sequence (no gates, no auth, no
 heartbeat) and exits 0. The value is deterministic for a given binary — re-run
 to confirm it matches before deploying. Re-extract it on every client rebuild.
 
-The four detection masks are **zero on a legitimate machine**, so the operator
-normally sets them to `00000000` — no extraction step is required for them.
+The three bound detection masks are **zero on a legitimate machine**, so the
+operator normally sets them to `00000000` — no extraction step is required for
+them.
 
-> Note: `SECBLIND_EXPECTED_ANTI_VM_MASK = 00000000` means a client running under
-> a hypervisor (non-zero `anti_vm`) derives a different key and is **rejected at
-> login**, not merely flagged. If virtualised customers must be supported, this
-> binding needs rethinking (it conflicts with the anti_vm=WARN telemetry policy).
-> See the anti_vm follow-up.
+`Project1.exe --print-masks` prints **all four** masks (anti_debug, anti_hook,
+tool_detect, anti_vm) for ops diagnostics. `anti_vm` is still useful to see even
+though it no longer enters the salt: a non-zero value just confirms the host is
+virtualised, which now only produces a heartbeat WARN, not a login rejection.
 
 ## Reproducibility
 
