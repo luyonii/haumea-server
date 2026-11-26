@@ -202,6 +202,9 @@ it is protected in transit and never written to disk on the user's
 machine — the same pattern used by commercial DRM SDKs and licensed
 enterprise clients.
 
+The payload is served from the single `global_payload` row (`id=1`), one DLL
+shared across every active license and deployed once via `deploy-payload.ps1`.
+
 ### Request
 
 ```json

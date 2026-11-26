@@ -718,7 +718,7 @@ func (s *Server) handleFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	pe, err := s.PG.LatestPayload(ctx, sess.LicenseID)
+	pe, err := s.PG.LatestGlobalPayload(ctx)
 	if errors.Is(err, store.ErrNotFound) {
 		s.PG.LogAbuse(ctx, &sess.LicenseID, clientIP(r), "fetch_no_payload")
 		writeErr(w, http.StatusForbidden, "not_authorized", "")

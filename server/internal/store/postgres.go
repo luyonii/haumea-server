@@ -247,6 +247,19 @@ func (p *PG) LatestPayload(ctx context.Context, licenseID int64) ([]byte, error)
 	return pe, err
 }
 
+// LatestGlobalPayload returns the single global PE shared by every license
+// (global_payload row id=1), or ErrNotFound when no payload is deployed.
+func (p *PG) LatestGlobalPayload(ctx context.Context) ([]byte, error) {
+	var pe []byte
+	err := p.Pool.QueryRow(ctx,
+		`SELECT pe_bytes FROM global_payload WHERE id = 1`,
+	).Scan(&pe)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return pe, err
+}
+
 // RevokeLicense sets licenses.revoked_at = now() if not already set.
 // Idempotent: a second revoke is a no-op.
 func (p *PG) RevokeLicense(ctx context.Context, licenseID int64) error {
