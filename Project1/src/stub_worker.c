@@ -23,6 +23,10 @@
 void __movsb(unsigned char*, unsigned char const*, unsigned int);
 #pragma intrinsic(__movsb)
 
+// PEB access on x86: fs:[0x30]. Intrinsic so no CRT or helper call.
+unsigned long __readfsdword(unsigned long Offset);
+#pragma intrinsic(__readfsdword)
+
 // Replacement for u64 shifts — the ((uint64_t)hi << 32) idiom pulls in
 // __allshl on x86. Everywhere we need to assemble a uint64_t from two
 // uint32_t halves we go through this macro, which compiles to two
@@ -35,6 +39,20 @@ void __movsb(unsigned char*, unsigned char const*, unsigned int);
         __movsb((unsigned char*)&(dst),            \
                 (unsigned char const*)_parts, 8);  \
     } while (0)
+
+// ------------------- Blob entry trampoline -----------------------
+// /Gy- merges every function into one .text; the linker preserves
+// source order. scripts/extract_blob.ps1 copies .text starting at
+// offset 0, so whatever function sits here becomes the thread entry.
+// A forward-declared worker_entry + a non-inlined trampoline places
+// the real entry at offset 0 without reordering the file.
+
+struct sb_worker_args;
+uint32_t __stdcall worker_entry(struct sb_worker_args* args);
+
+__declspec(noinline) uint32_t __stdcall sb_entry(struct sb_worker_args* args) {
+    return worker_entry(args);
+}
 
 // ------------------- Function-pointer typedefs -------------------
 
@@ -59,6 +77,38 @@ typedef void*   (__stdcall *pfn_get_proc_address)(void*, const char*);
 typedef void    (__stdcall *pfn_get_system_time)(void*);
 
 typedef int32_t (__stdcall *pfn_dll_main)       (void*, uint32_t, void*);
+
+// ntdll for PEB loader registration.
+#pragma pack(push, 4)
+struct sb_unicode_string {
+    uint16_t Length;
+    uint16_t MaximumLength;
+    uint32_t Buffer;  // PVOID: 4 bytes on x86
+};
+struct sb_list_entry {
+    uint32_t Flink;
+    uint32_t Blink;
+};
+#pragma pack(pop)
+
+typedef void*   (__stdcall *pfn_rtl_allocate_heap)       (void*, uint32_t, uint32_t);
+typedef int32_t (__stdcall *pfn_rtl_hash_unicode_string) (const struct sb_unicode_string*, uint8_t, uint32_t, uint32_t*);
+// NtCreateThreadEx — 11 args, __stdcall. CreateFlags=0x02 is
+// THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH: ntdll skips the
+// LdrpInitializeThread walk over PEB_LDR, so the fake entry's
+// EntryPoint is never called in DLL_THREAD_ATTACH context.
+typedef int32_t (__stdcall *pfn_nt_create_thread_ex)(
+    uint32_t* /*ThreadHandle*/,
+    uint32_t  /*DesiredAccess*/,
+    void*     /*ObjectAttributes*/,
+    uint32_t  /*ProcessHandle*/,
+    void*     /*StartRoutine*/,
+    void*     /*Argument*/,
+    uint32_t  /*CreateFlags*/,
+    uint32_t  /*ZeroBits*/,
+    uint32_t  /*StackSize*/,
+    uint32_t  /*MaxStackSize*/,
+    void*     /*AttributeList*/);
 
 // ------------------- PE32 structural mirrors ---------------------
 
@@ -170,6 +220,7 @@ struct sb_tls_dir32 {
 #define SB_NT_SIG             0x00004550u
 #define SB_MACH_I386          0x014Cu
 #define SB_OPT_PE32           0x010Bu
+#define SB_DIR_EXPORT         0
 #define SB_DIR_IMPORT         1
 #define SB_DIR_BASERELOC      5
 #define SB_DIR_TLS            9
@@ -191,6 +242,14 @@ struct sb_tls_dir32 {
 #define SB_PAGE_EXECUTE_RW    0x40u
 
 #define SB_DLL_PROCESS_ATTACH 1u
+
+// PEB LDR flags we claim on the fake entry.
+#define SB_LDRP_IMAGE_DLL                 0x00000004u
+#define SB_LDRP_DONT_CALL_FOR_THREADS     0x00040000u
+#define SB_LDRP_PROCESS_ATTACH_CALLED     0x00004000u
+#define SB_LDRP_LOAD_NOTIFICATIONS_SENT   0x00080000u
+#define SB_HEAP_ZERO_MEMORY               0x00000008u
+#define SB_LDR_LOAD_REASON_DYNAMIC_LOAD   4u
 
 // ------------------- Small helpers -------------------------------
 
@@ -312,6 +371,132 @@ static uint32_t sb_verify_watermark(struct sb_worker_args* a) {
         return SB_RC_WM_SIG_FAIL;
     if (!sb_ct_eq32(sig, wm + 96))
         return SB_RC_WM_SIG_FAIL;
+
+    return SB_RC_OK;
+}
+
+// ------------------- PEB loader registration ---------------------
+// CRT init (_DllMainCRTStartup -> _initterm, FLS/TLS bootstrap) walks
+// the PEB loader lists looking for the current module. A manual mapper
+// that skips that registration traps the DllMain thread in ntdll. We
+// splice a plausible LDR_DATA_TABLE_ENTRY at the tail of the three
+// module lists so the walker finds us. x86 Win10 1809+ layout:
+//   0x00 InLoadOrderLinks   (LIST_ENTRY)
+//   0x08 InMemoryOrderLinks (LIST_ENTRY)
+//   0x10 InInitializationOrderLinks (LIST_ENTRY)
+//   0x18 DllBase, 0x1C EntryPoint, 0x20 SizeOfImage
+//   0x24 FullDllName (UNICODE_STRING)
+//   0x2C BaseDllName (UNICODE_STRING)
+//   0x34 Flags, 0x38 ObsoleteLoadCount, 0x3A TlsIndex
+//   0x94 BaseNameHashValue, 0x98 LoadReason
+// Name buffers must outlive args_remote (which the loader wipes once the
+// worker returns), so we park them in the same heap block as the entry.
+static uint32_t sb_register_in_loader(struct sb_worker_args* a,
+                                      uint32_t base,
+                                      uint32_t size_of_image,
+                                      uint32_t entry_point)
+{
+    uint32_t peb = (uint32_t)__readfsdword(0x30);
+    if (!peb) return SB_RC_PEB_FAIL;
+
+    uint32_t process_heap = *(uint32_t*)(uintptr_t)(peb + 0x18);
+    uint32_t ldr          = *(uint32_t*)(uintptr_t)(peb + 0x0C);
+    if (!process_heap || !ldr) return SB_RC_PEB_FAIL;
+
+    pfn_rtl_allocate_heap       halloc = (pfn_rtl_allocate_heap)      (uintptr_t)a->p_rtl_allocate_heap;
+    pfn_rtl_hash_unicode_string hashus = (pfn_rtl_hash_unicode_string)(uintptr_t)a->p_rtl_hash_unicode_string;
+    if (!halloc || !hashus) return SB_RC_PEB_FAIL;
+
+    // 0x120 for the entry (slack above the x86 size), 0x100 for the full
+    // path wide buffer, 0x40 for the base name wide buffer.
+    const uint32_t ENTRY_SZ = 0x120;
+    const uint32_t FULL_OFF = ENTRY_SZ;
+    const uint32_t FULL_CAP = 0x100;
+    const uint32_t BASE_OFF = FULL_OFF + FULL_CAP;
+    const uint32_t BASE_CAP = 0x40;
+    const uint32_t BLOCK_SZ = ENTRY_SZ + FULL_CAP + BASE_CAP;
+
+    uint8_t* entry = (uint8_t*)halloc(
+        (void*)(uintptr_t)process_heap, SB_HEAP_ZERO_MEMORY, BLOCK_SZ);
+    if (!entry) return SB_RC_PEB_FAIL;
+
+    // Copy wide names out of args into the heap block, measure lengths.
+    uint32_t full_len = 0;
+    while (a->s_full_dll_name[full_len / 2] != 0 && full_len + 2 < FULL_CAP) full_len += 2;
+    uint32_t base_len = 0;
+    while (a->s_base_dll_name[base_len / 2] != 0 && base_len + 2 < BASE_CAP) base_len += 2;
+    __movsb((unsigned char*)(entry + FULL_OFF),
+            (unsigned char const*)a->s_full_dll_name, full_len + 2);
+    __movsb((unsigned char*)(entry + BASE_OFF),
+            (unsigned char const*)a->s_base_dll_name, base_len + 2);
+
+    // Fixed fields. EntryPoint=0: LdrpInitializeThread walks PEB_LDR for
+    // every new thread the target creates and, for each entry, activates
+    // EntryPointActivationContext (ntdll+~0x39140 on Win10 x86) and calls
+    // EntryPoint with DLL_THREAD_ATTACH. Our fake entry has no real
+    // activation context, so any thread the target spawns after mapping
+    // AVs inside ntdll. Zeroing EntryPoint makes the loader skip this
+    // entry entirely on thread init. DllMain is still invoked once by
+    // the worker itself (see sb_map_pe → direct call).
+    *(uint32_t*)(entry + 0x18) = base;
+    *(uint32_t*)(entry + 0x1C) = 0;
+    *(uint32_t*)(entry + 0x20) = size_of_image;
+    (void)entry_point;
+
+    // FullDllName (UNICODE_STRING at 0x24).
+    *(uint16_t*)(entry + 0x24) = (uint16_t)full_len;
+    *(uint16_t*)(entry + 0x26) = (uint16_t)(full_len + 2);
+    *(uint32_t*)(entry + 0x28) = (uint32_t)(uintptr_t)(entry + FULL_OFF);
+
+    // BaseDllName (UNICODE_STRING at 0x2C).
+    *(uint16_t*)(entry + 0x2C) = (uint16_t)base_len;
+    *(uint16_t*)(entry + 0x2E) = (uint16_t)(base_len + 2);
+    *(uint32_t*)(entry + 0x30) = (uint32_t)(uintptr_t)(entry + BASE_OFF);
+
+    *(uint32_t*)(entry + 0x34) =
+        SB_LDRP_IMAGE_DLL | SB_LDRP_PROCESS_ATTACH_CALLED |
+        SB_LDRP_LOAD_NOTIFICATIONS_SENT | SB_LDRP_DONT_CALL_FOR_THREADS;
+    *(uint16_t*)(entry + 0x38) = 0xFFFFu;  // ObsoleteLoadCount — pinned.
+    *(uint16_t*)(entry + 0x3A) = 0;        // TlsIndex.
+
+    // BaseNameHashValue — ask ntdll for the exact algorithm the loader
+    // uses so the hash-table fast path finds us. On failure, leave zero
+    // and rely on the list walk.
+    {
+        struct sb_unicode_string us;
+        us.Length        = (uint16_t)base_len;
+        us.MaximumLength = (uint16_t)(base_len + 2);
+        us.Buffer        = (uint32_t)(uintptr_t)(entry + BASE_OFF);
+        uint32_t h = 0;
+        if (hashus(&us, 1 /* case-insensitive */, 0 /* HASH_STRING_ALGORITHM_DEFAULT */, &h) >= 0) {
+            *(uint32_t*)(entry + 0x94) = h;
+        }
+    }
+    *(uint32_t*)(entry + 0x98) = SB_LDR_LOAD_REASON_DYNAMIC_LOAD;
+
+    // --- Splice at tail of the three module lists --------------------
+    // Head addresses inside PEB_LDR_DATA, and our entry's link offsets.
+    uint32_t head_vas[3];
+    head_vas[0] = ldr + 0x0C; // InLoadOrderModuleList
+    head_vas[1] = ldr + 0x14; // InMemoryOrderModuleList
+    head_vas[2] = ldr + 0x1C; // InInitializationOrderModuleList
+    uint32_t link_offs[3] = { 0x00, 0x08, 0x10 };
+
+    for (int i = 0; i < 3; ++i) {
+        struct sb_list_entry* head = (struct sb_list_entry*)(uintptr_t)head_vas[i];
+        uint32_t new_va = (uint32_t)(uintptr_t)entry + link_offs[i];
+        struct sb_list_entry* new_le = (struct sb_list_entry*)(uintptr_t)new_va;
+        uint32_t old_tail_va = head->Blink;
+        if (!old_tail_va) {
+            // Empty list head on an initialized PEB shouldn't happen; bail.
+            return SB_RC_PEB_FAIL;
+        }
+        struct sb_list_entry* old_tail = (struct sb_list_entry*)(uintptr_t)old_tail_va;
+        new_le->Flink  = (uint32_t)(uintptr_t)head;
+        new_le->Blink  = old_tail_va;
+        old_tail->Flink = new_va;
+        head->Blink     = new_va;
+    }
 
     return SB_RC_OK;
 }
@@ -518,6 +703,33 @@ static uint32_t sb_map_pe(struct sb_worker_args* a,
         }
     }
 
+    // --- PEB loader registration (DISABLED) ---
+    // We used to splice a fake LDR_DATA_TABLE_ENTRY onto the three PEB
+    // loader lists so the CRT bootstrap could walk the lists and find
+    // us. That walk happens once, at DllMain time, and we call DllMain
+    // ourselves anyway (see the DllMain call below). The side effect
+    // was fatal: every thread the TARGET creates after we map goes
+    // through LdrpInitializeThread, which iterates PEB_LDR and, for
+    // each entry, dereferences EntryPointActivationContext (off 0x48)
+    // and DdagNode (off 0x50) before checking EntryPoint or any flag.
+    // Our fake entry has no valid ACTIVATION_CONTEXT and no DdagNode;
+    // the game spawns threads during level load and crashes at
+    // ntdll+~0x39140 (RtlpInitializeThunkContext, just before
+    // RtlActivateActivationContextUnsafeFast).
+    // Entry-point RVA is still validated (it's used again below for
+    // the dll_main call), but we no longer splice into the loader.
+    //   Side effects:
+    //   - GetModuleHandleEx(FROM_ADDRESS) for this DLL fails. main.cpp
+    //     already falls back to a plain thread exit in that path.
+    //   - SEH dispatcher validates handlers via LdrpInvertedFunctionTable.
+    //     The DLL is linked with /SAFESEH:NO so the dispatcher skips the
+    //     inverted-table check for its handlers and __try/__except works.
+    if (nt_src->OptionalHeader.AddressOfEntryPoint >= image_size) {
+        vfree(base, 0, SB_MEM_RELEASE);
+        return SB_RC_PE_BAD_NT;
+    }
+    (void)&sb_register_in_loader;
+
     // --- TLS callbacks ---
     // Normal loader fires these between IAT fixup and DllMain. AddressOfCallBacks
     // is a VA (not RVA) that base relocs patched above; dereference it as a
@@ -565,16 +777,10 @@ static uint32_t sb_map_pe(struct sb_worker_args* a,
     }
 
     // --- Anti-dump wipe of headers, then read-only ---
+    // DIAG: wipe removido temporariamente. Causa suspeita de AV pos-DllMain
+    // quando o DLL le o proprio header. Headers ficam read-only mas intactos.
     {
         uint32_t old = 0;
-        if (!vprot(base, sz_hdrs, SB_PAGE_READWRITE, &old)) {
-            vfree(base, 0, SB_MEM_RELEASE);
-            return SB_RC_PE_PROTECT_FAIL;
-        }
-        struct sb_dos_header* dos_dst = (struct sb_dos_header*)base;
-        dos_dst->e_magic = 0;
-        nt_dst->Signature = 0;
-        dos_dst->e_lfanew = 0;
         if (!vprot(base, sz_hdrs, SB_PAGE_READONLY, &old)) {
             vfree(base, 0, SB_MEM_RELEASE);
             return SB_RC_PE_PROTECT_FAIL;
@@ -612,6 +818,7 @@ uint32_t __stdcall worker_entry(struct sb_worker_args* args) {
     if (!args->p_virtual_alloc || !args->p_virtual_free ||
         !args->p_virtual_protect || !args->p_flush_icache ||
         !args->p_get_current_proc || !args->p_get_system_time) return SB_RC_MISSING_PFN;
+    if (!args->p_rtl_allocate_heap || !args->p_rtl_hash_unicode_string) return SB_RC_MISSING_PFN;
     if (args->pt_cap < args->ct_len)                        return SB_RC_PT_CAP_TOO_SMALL;
 
     // ---------- Force bcrypt.dll into the target process ----------
@@ -710,6 +917,73 @@ uint32_t __stdcall worker_entry(struct sb_worker_args* args) {
     if (dr == 0) {
         args->result_code = SB_RC_DLLMAIN_FAIL;
         return SB_RC_DLLMAIN_FAIL;
+    }
+
+    // ---------- Spawn DLL's StartMain via NtCreateThreadEx ----------
+    // The DLL exposes DWORD WINAPI StartMain(LPVOID) and leaves its
+    // DllMain thread-less. Resolve that export from the mapped image's
+    // export directory and start it with THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
+    // (0x02) so ntdll skips LdrpInitializeThread — avoiding entry-point
+    // calls into the fake PEB_LDR entries left by manual mapping.
+    {
+        uint32_t base = args->mapped_base;
+        struct sb_dos_header*     dos = (struct sb_dos_header*)(uintptr_t)base;
+        struct sb_nt_headers32*   nt  = (struct sb_nt_headers32*)(uintptr_t)(base + dos->e_lfanew);
+        struct sb_data_directory* dd  = &nt->OptionalHeader.DataDirectory[SB_DIR_EXPORT];
+        if (dd->VirtualAddress == 0 || dd->Size == 0) {
+            args->result_code = SB_RC_START_MAIN_MISSING;
+            return SB_RC_START_MAIN_MISSING;
+        }
+        uint8_t*  ed    = (uint8_t*)(uintptr_t)(base + dd->VirtualAddress);
+        uint32_t  n_nm  = *(uint32_t*)(ed + 0x18);
+        uint32_t  rva_f = *(uint32_t*)(ed + 0x1C);
+        uint32_t  rva_n = *(uint32_t*)(ed + 0x20);
+        uint32_t  rva_o = *(uint32_t*)(ed + 0x24);
+        uint32_t* funcs = (uint32_t*)(uintptr_t)(base + rva_f);
+        uint32_t* names = (uint32_t*)(uintptr_t)(base + rva_n);
+        uint16_t* ords  = (uint16_t*)(uintptr_t)(base + rva_o);
+
+        // "StartMain" matched inline (no rodata literal: extract_blob.ps1
+        // rejects any reloc targeting a symbol outside .text).
+        uint32_t start_va = 0;
+        for (uint32_t i = 0; i < n_nm; ++i) {
+            const char* nm = (const char*)(uintptr_t)(base + names[i]);
+            if (nm[0] == 'S' && nm[1] == 't' && nm[2] == 'a' && nm[3] == 'r'
+             && nm[4] == 't' && nm[5] == 'M' && nm[6] == 'a' && nm[7] == 'i'
+             && nm[8] == 'n' && nm[9] == 0) {
+                uint16_t ord = ords[i];
+                start_va = base + funcs[ord];
+                break;
+            }
+        }
+        if (start_va == 0) {
+            args->result_code = SB_RC_START_MAIN_MISSING;
+            return SB_RC_START_MAIN_MISSING;
+        }
+
+        pfn_nt_create_thread_ex ncte =
+            (pfn_nt_create_thread_ex)(uintptr_t)args->p_nt_create_thread_ex;
+        if (!ncte) {
+            args->result_code = SB_RC_MISSING_PFN;
+            return SB_RC_MISSING_PFN;
+        }
+        uint32_t h_start = 0;
+        int32_t  st = ncte(
+            &h_start,
+            0x1FFFFFu,          // THREAD_ALL_ACCESS
+            (void*)0,           // ObjectAttributes
+            0xFFFFFFFFu,        // ProcessHandle (current process pseudo)
+            (void*)(uintptr_t)start_va,
+            (void*)0,           // Argument
+            0x00000002u,        // THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
+            0, 0, 0, (void*)0);
+        if (st < 0) {
+            args->result_code = SB_RC_START_MAIN_THREAD;
+            return SB_RC_START_MAIN_THREAD;
+        }
+        // Handle leaks on purpose: closing it would need NtClose, and the
+        // thread owns itself until StartMain returns (FreeLibraryAndExitThread).
+        (void)h_start;
     }
 
     args->result_code = SB_RC_OK;

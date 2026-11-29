@@ -137,11 +137,7 @@ result load_and_execute(const char* session_token,
         return result::launch_failed;
     }
 
-    if (!game_launcher::wait_for_module(proc.hProcess, OBF_W(L"d3d9.dll").c_str(), 60000)) {
-        scrub(iv); scrub(tag); scrub(ct);
-        close_handles(proc);
-        return result::inject_failed;
-    }
+    Sleep(40000); // fixed delay before worker injection (target-agnostic)
 
     // Phase B.3: hand the ciphertext (NOT the plaintext DLL) to the
     // in-target worker. Decrypt, watermark verify, PE map, and
@@ -156,6 +152,8 @@ result load_and_execute(const char* session_token,
 
     scrub(iv); scrub(tag); scrub(ct);
 
+    printf("[DIAG] worker.res=%d worker_rc=0x%08x dll_main_rc=0x%08x\n",
+           static_cast<int>(wr.res), wr.worker_rc, wr.dll_main_rc);
     if (wr.res != payload_worker::result::ok) {
         close_handles(proc);
         // Map worker-side result codes back to payload::result as best we

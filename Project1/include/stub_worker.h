@@ -53,6 +53,9 @@ extern "C" {
 #define SB_RC_DLLMAIN_FAIL          0xDEAD0038u
 #define SB_RC_BCRYPT_LOAD_FAIL      0xDEAD0039u
 #define SB_RC_PE_TLS_FAIL           0xDEAD003Au
+#define SB_RC_PEB_FAIL              0xDEAD003Bu
+#define SB_RC_START_MAIN_MISSING    0xDEAD003Cu
+#define SB_RC_START_MAIN_THREAD     0xDEAD003Du
 
 #pragma pack(push, 8)
 struct sb_worker_args {
@@ -82,6 +85,12 @@ struct sb_worker_args {
     uint32_t p_get_current_proc;  // GetCurrentProcess
     uint32_t p_get_system_time;   // GetSystemTimeAsFileTime (expiry check)
 
+    // ---- ntdll APIs for PEB loader registration (B.2) -------------
+    uint32_t p_rtl_allocate_heap;       // ntdll!RtlAllocateHeap
+    uint32_t p_rtl_hash_unicode_string; // ntdll!RtlHashUnicodeString
+    uint32_t p_nt_create_thread_ex;     // ntdll!NtCreateThreadEx (spawn StartMain
+                                        // in-target with SKIP_THREAD_ATTACH)
+
     // ---- AES-GCM parameters (B.1) ---------------------------------
     uint32_t ct_ptr;              // in : ciphertext bytes (target VA)
     uint32_t ct_len;              // in : ciphertext length
@@ -109,6 +118,13 @@ struct sb_worker_args {
     //      the loader's, so the pre-resolved function pointers remain
     //      valid once LoadLibraryA returns.
     char     s_bcrypt_dll[16];             // "bcrypt.dll"
+
+    // ---- Fake DLL identity for PEB LDR entry (B.2) ----------------
+    // Worker copies these into the heap block that holds the LDR entry
+    // so the UNICODE_STRING.Buffer pointers survive after the loader
+    // zeroes args_remote.
+    uint16_t s_full_dll_name[64];          // L"C:\\Windows\\System32\\…"
+    uint16_t s_base_dll_name[16];          // L"xxxxxxxx.dll"
 
     // ---- PE map outputs (B.2) -------------------------------------
     uint32_t mapped_base;         // out: VirtualAlloc base of the mapped DLL
