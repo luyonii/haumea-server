@@ -70,18 +70,25 @@ void scrub_payload_key() {
 // on purpose: there must be no single `call sample_mix` an attacker can NOP to
 // disarm every point at once. SHA-256 is the only shared primitive; patching it
 // just corrupts the digest -> wrong key -> login rejected (fail-closed).
+// Layout: 32 (prev digest) || 32 (SHA-256 of .text) || 4 (code_fingerprint)
+// || 4 (sample index k). The SHA-256 replaces the audit-2026-11-28 #4
+// CRC32 whose maleability let a .text patch + 4-byte code-cave fix-up
+// restore the polynomial and forge a clean digest. code_fingerprint stays
+// as a cheap secondary sample over the four trap functions.
 #define SB_MIX_SAMPLE(digest, k) do {                                          \
-        uint8_t sb_buf[44];                                                    \
+        uint8_t sb_buf[72];                                                    \
         for (int sb_i = 0; sb_i < 32; ++sb_i) sb_buf[sb_i] = (digest)[sb_i];   \
-        uint32_t sb_crc = anti_tamper::text_section_crc32();                   \
+        uint8_t sb_tx[32];                                                     \
+        (void)anti_tamper::text_section_sha256(sb_tx);                         \
+        for (int sb_i = 0; sb_i < 32; ++sb_i) sb_buf[32 + sb_i] = sb_tx[sb_i]; \
         uint32_t sb_fp  = canary::code_fingerprint();                          \
-        sb_buf[32] = (uint8_t)sb_crc;        sb_buf[33] = (uint8_t)(sb_crc>>8); \
-        sb_buf[34] = (uint8_t)(sb_crc>>16);  sb_buf[35] = (uint8_t)(sb_crc>>24);\
-        sb_buf[36] = (uint8_t)sb_fp;         sb_buf[37] = (uint8_t)(sb_fp>>8);  \
-        sb_buf[38] = (uint8_t)(sb_fp>>16);   sb_buf[39] = (uint8_t)(sb_fp>>24); \
-        sb_buf[40] = (uint8_t)((k));         sb_buf[41] = (uint8_t)((k)>>8);    \
-        sb_buf[42] = (uint8_t)((k)>>16);     sb_buf[43] = (uint8_t)((k)>>24);   \
+        sb_buf[64] = (uint8_t)sb_fp;         sb_buf[65] = (uint8_t)(sb_fp>>8);  \
+        sb_buf[66] = (uint8_t)(sb_fp>>16);   sb_buf[67] = (uint8_t)(sb_fp>>24); \
+        sb_buf[68] = (uint8_t)((k));         sb_buf[69] = (uint8_t)((k)>>8);    \
+        sb_buf[70] = (uint8_t)((k)>>16);     sb_buf[71] = (uint8_t)((k)>>24);   \
         watermark::sha256(sb_buf, sizeof(sb_buf), (digest));                   \
+        volatile uint8_t* sb_tz = sb_tx;                                       \
+        for (int sb_i = 0; sb_i < 32; ++sb_i) sb_tz[sb_i] = 0;                 \
     } while (0)
 
 int wmain(int argc, wchar_t* argv[]) {

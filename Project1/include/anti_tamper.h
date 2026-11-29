@@ -14,6 +14,16 @@ constexpr uint32_t SENTINEL_NOT_FOUND = 0xFFFFFFFFu;
 // CNT_CODE|MEM_EXECUTE).
 uint32_t text_section_crc32();
 
+// SHA-256 of this process's .text section, 32 bytes. Audit 2026-11-28 #4:
+// CRC32 is forgeable (patch + 4-byte fix-up in a code cave restores the
+// polynomial). Feeding the full SHA-256 of the actual .text bytes into the
+// running_digest closes that collision path — reproducing the baseline now
+// requires a full second-preimage on SHA-256. Returns false if no code
+// section can be identified or the hashing API fails; on failure, `out` is
+// deliberately NOT zeroed so the resulting running_digest still differs
+// from the clean baseline (fail-closed via wrong-key on authenticate).
+bool text_section_sha256(uint8_t out[32]);
+
 // Returns false if the current CRC differs from baseline, or if baseline is
 // SENTINEL_NOT_FOUND (initial snapshot failed — treated as tamper).
 bool verify(uint32_t baseline);
