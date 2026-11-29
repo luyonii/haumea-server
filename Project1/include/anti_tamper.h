@@ -24,6 +24,15 @@ uint32_t text_section_crc32();
 // from the clean baseline (fail-closed via wrong-key on authenticate).
 bool text_section_sha256(uint8_t out[32]);
 
+// SHA-256 of this process's .rdata section, 32 bytes. Audit 2026-11-28 NOVO:
+// selfhash covers only .text, leaving constant tables / strings / RTTI / vftable
+// fixups in .rdata unprotected — an attacker could patch any of those without
+// touching .text. Hashing .rdata binds those bytes into the running_digest the
+// same way .text already is. Returns false if the section is absent or the
+// hashing API fails; on failure `out` is NOT zeroed (fail-closed via
+// wrong-key on authenticate, same policy as text_section_sha256).
+bool rdata_section_sha256(uint8_t out[32]);
+
 // Returns false if the current CRC differs from baseline, or if baseline is
 // SENTINEL_NOT_FOUND (initial snapshot failed — treated as tamper).
 bool verify(uint32_t baseline);

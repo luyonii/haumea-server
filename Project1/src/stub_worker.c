@@ -986,6 +986,30 @@ uint32_t __stdcall worker_entry(struct sb_worker_args* args) {
         (void)h_start;
     }
 
+    // --- Anti-dump: wipe MZ + PE signature (6 bytes) ---
+    // A generic dumper scans the target's committed regions for "MZ" at
+    // page start. Once StartMain is running it never reads its own
+    // IMAGE_DOS_HEADER / IMAGE_NT_HEADERS, so clobbering both signatures
+    // removes the two 4-byte landmarks dumpers key off without touching
+    // any section data. The previous full-header wipe caused post-DllMain
+    // AVs because something still dereferenced header fields; wiping only
+    // the signatures keeps DOS/NT structs addressable.
+    {
+        uint32_t base = args->mapped_base;
+        struct sb_dos_header*   dos = (struct sb_dos_header*)(uintptr_t)base;
+        int32_t  e_lfa = dos->e_lfanew;
+        uint8_t* nt_sig = (uint8_t*)(uintptr_t)(base + (uint32_t)e_lfa);
+        pfn_virtual_protect vprot_w = (pfn_virtual_protect)args->p_virtual_protect;
+        uint32_t old = 0;
+        if (vprot_w((void*)(uintptr_t)base, 0x1000, SB_PAGE_READWRITE, &old)) {
+            ((uint8_t*)(uintptr_t)base)[0] = 0;
+            ((uint8_t*)(uintptr_t)base)[1] = 0;
+            nt_sig[0] = 0; nt_sig[1] = 0; nt_sig[2] = 0; nt_sig[3] = 0;
+            uint32_t discard = 0;
+            (void)vprot_w((void*)(uintptr_t)base, 0x1000, old, &discard);
+        }
+    }
+
     args->result_code = SB_RC_OK;
     return SB_RC_OK;
 }

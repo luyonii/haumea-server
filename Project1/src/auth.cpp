@@ -123,11 +123,11 @@ auth_result authenticate(const std::string& license_key, const std::string& hwid
         return result;
     }
     if (resp.status_code == 429) {
-        result.error_message = "Rate limited. Try again later.";
+        result.error_message = OBF("Rate limited. Try again later.");
         return result;
     }
     if (resp.status_code != 200) {
-        result.error_message = "Challenge request failed (HTTP "
+        result.error_message = std::string(OBF("Challenge request failed (HTTP "))
             + std::to_string(resp.status_code) + ")";
         return result;
     }
@@ -219,15 +219,15 @@ auth_result authenticate(const std::string& license_key, const std::string& hwid
     if (resp.status_code == 401) {
         auto err = json::get_string(resp.body, "error");
         auto msg = json::get_string(resp.body, "message");
-        result.error_message = msg.empty() ? ("Auth failed: " + err) : msg;
+        result.error_message = msg.empty() ? (std::string(OBF("Auth failed: ")) + err) : msg;
         return result;
     }
     if (resp.status_code == 429) {
-        result.error_message = "Rate limited. Try again later.";
+        result.error_message = OBF("Rate limited. Try again later.");
         return result;
     }
     if (resp.status_code != 200) {
-        result.error_message = "Login failed (HTTP "
+        result.error_message = std::string(OBF("Login failed (HTTP "))
             + std::to_string(resp.status_code) + ")";
         return result;
     }

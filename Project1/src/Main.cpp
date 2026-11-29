@@ -70,25 +70,34 @@ void scrub_payload_key() {
 // on purpose: there must be no single `call sample_mix` an attacker can NOP to
 // disarm every point at once. SHA-256 is the only shared primitive; patching it
 // just corrupts the digest -> wrong key -> login rejected (fail-closed).
-// Layout: 32 (prev digest) || 32 (SHA-256 of .text) || 4 (code_fingerprint)
-// || 4 (sample index k). The SHA-256 replaces the audit-2026-11-28 #4
-// CRC32 whose maleability let a .text patch + 4-byte code-cave fix-up
-// restore the polynomial and forge a clean digest. code_fingerprint stays
-// as a cheap secondary sample over the four trap functions.
+// Layout: 32 (prev digest) || 32 (SHA-256 of .text) || 32 (SHA-256 of .rdata)
+// || 4 (code_fingerprint) || 4 (sample index k). The SHA-256 of .text replaces
+// the audit-2026-11-28 #4 CRC32 whose maleability let a .text patch + 4-byte
+// code-cave fix-up restore the polynomial and forge a clean digest. Adding
+// .rdata (audit 2026-11-28 NOVO: selfhash only covers .text) extends the same
+// collision barrier over constant tables / strings / RTTI / vftable fixups,
+// so a patch to any of those also breaks the running digest.
+// code_fingerprint stays as a cheap secondary sample over the four trap
+// functions.
 #define SB_MIX_SAMPLE(digest, k) do {                                          \
-        uint8_t sb_buf[72];                                                    \
+        uint8_t sb_buf[104];                                                   \
         for (int sb_i = 0; sb_i < 32; ++sb_i) sb_buf[sb_i] = (digest)[sb_i];   \
         uint8_t sb_tx[32];                                                     \
         (void)anti_tamper::text_section_sha256(sb_tx);                         \
         for (int sb_i = 0; sb_i < 32; ++sb_i) sb_buf[32 + sb_i] = sb_tx[sb_i]; \
+        uint8_t sb_rd[32];                                                     \
+        (void)anti_tamper::rdata_section_sha256(sb_rd);                        \
+        for (int sb_i = 0; sb_i < 32; ++sb_i) sb_buf[64 + sb_i] = sb_rd[sb_i]; \
         uint32_t sb_fp  = canary::code_fingerprint();                          \
-        sb_buf[64] = (uint8_t)sb_fp;         sb_buf[65] = (uint8_t)(sb_fp>>8);  \
-        sb_buf[66] = (uint8_t)(sb_fp>>16);   sb_buf[67] = (uint8_t)(sb_fp>>24); \
-        sb_buf[68] = (uint8_t)((k));         sb_buf[69] = (uint8_t)((k)>>8);    \
-        sb_buf[70] = (uint8_t)((k)>>16);     sb_buf[71] = (uint8_t)((k)>>24);   \
+        sb_buf[96]  = (uint8_t)sb_fp;         sb_buf[97]  = (uint8_t)(sb_fp>>8);  \
+        sb_buf[98]  = (uint8_t)(sb_fp>>16);   sb_buf[99]  = (uint8_t)(sb_fp>>24); \
+        sb_buf[100] = (uint8_t)((k));         sb_buf[101] = (uint8_t)((k)>>8);    \
+        sb_buf[102] = (uint8_t)((k)>>16);     sb_buf[103] = (uint8_t)((k)>>24);   \
         watermark::sha256(sb_buf, sizeof(sb_buf), (digest));                   \
         volatile uint8_t* sb_tz = sb_tx;                                       \
         for (int sb_i = 0; sb_i < 32; ++sb_i) sb_tz[sb_i] = 0;                 \
+        volatile uint8_t* sb_rz = sb_rd;                                       \
+        for (int sb_i = 0; sb_i < 32; ++sb_i) sb_rz[sb_i] = 0;                 \
     } while (0)
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -99,6 +108,7 @@ int wmain(int argc, wchar_t* argv[]) {
     // running_digest accumulates the code-integrity samples (see SB_MIX_SAMPLE).
     uint8_t running_digest[32]{};
 
+#ifdef SECBLIND_BASELINE_TOOL
     // Baseline helper: run ONLY the sampling sequence (no gates, no auth, no
     // heartbeat) and print the expected running digest, then exit. The operator
     // runs `Project1.exe --print-baseline` once on a clean reference machine and
@@ -106,6 +116,10 @@ int wmain(int argc, wchar_t* argv[]) {
     // digest depends only on the (crc, fp, k) sequence — constant for a clean
     // binary — so computing the samples back-to-back here yields the same value
     // the interleaved production path below does.
+    // Audit 2026-11-28 NOVO: gated behind SECBLIND_BASELINE_TOOL so the shipping
+    // Release binary carries neither the --print-baseline nor --print-masks
+    // paths. The op builds a dedicated baseline binary (/D SECBLIND_BASELINE_TOOL)
+    // on the reference machine to produce the expected digest and masks.
     if (argc >= 2 && argv && argv[1] && wcscmp(argv[1], L"--print-baseline") == 0) {
         SB_MIX_SAMPLE(running_digest, 1);
         SB_MIX_SAMPLE(running_digest, 2);
@@ -132,6 +146,7 @@ int wmain(int argc, wchar_t* argv[]) {
         printf("SECBLIND_EXPECTED_ANTI_VM_MASK=%08x\n",     rpt.anti_vm);
         return 0;
     }
+#endif
 
     uint32_t crc_baseline  = anti_tamper::text_section_crc32();
     uint32_t code_baseline = canary::code_fingerprint();
