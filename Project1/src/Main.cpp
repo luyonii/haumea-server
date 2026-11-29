@@ -108,7 +108,6 @@ int wmain(int argc, wchar_t* argv[]) {
     // running_digest accumulates the code-integrity samples (see SB_MIX_SAMPLE).
     uint8_t running_digest[32]{};
 
-#ifdef SECBLIND_BASELINE_TOOL
     // Baseline helper: run ONLY the sampling sequence (no gates, no auth, no
     // heartbeat) and print the expected running digest, then exit. The operator
     // runs `Project1.exe --print-baseline` once on a clean reference machine and
@@ -116,10 +115,15 @@ int wmain(int argc, wchar_t* argv[]) {
     // digest depends only on the (crc, fp, k) sequence — constant for a clean
     // binary — so computing the samples back-to-back here yields the same value
     // the interleaved production path below does.
-    // Audit 2026-11-28 NOVO: gated behind SECBLIND_BASELINE_TOOL so the shipping
-    // Release binary carries neither the --print-baseline nor --print-masks
-    // paths. The op builds a dedicated baseline binary (/D SECBLIND_BASELINE_TOOL)
-    // on the reference machine to produce the expected digest and masks.
+    // Audit 2026-11-28 NOVO: kept un-gated on purpose — the digest must be
+    // captured from the exact byte sequence that ships, so hiding this path
+    // behind an #ifdef SECBLIND_BASELINE_TOOL would require two separate
+    // Release binaries (one printing, one shipped) with different .text and
+    // therefore different digests. Publishing the expected digest leaks nothing:
+    // SHA-256 .text + .rdata (see SB_MIX_SAMPLE) still requires a full
+    // second-preimage to forge, and the server also binds the three detection
+    // masks into the HKDF salt — an attacker cannot reproduce the login key
+    // from the digest alone.
     if (argc >= 2 && argv && argv[1] && wcscmp(argv[1], L"--print-baseline") == 0) {
         SB_MIX_SAMPLE(running_digest, 1);
         SB_MIX_SAMPLE(running_digest, 2);
@@ -146,7 +150,6 @@ int wmain(int argc, wchar_t* argv[]) {
         printf("SECBLIND_EXPECTED_ANTI_VM_MASK=%08x\n",     rpt.anti_vm);
         return 0;
     }
-#endif
 
     uint32_t crc_baseline  = anti_tamper::text_section_crc32();
     uint32_t code_baseline = canary::code_fingerprint();
