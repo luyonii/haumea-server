@@ -155,27 +155,126 @@ static bool sha256_hex(const uint8_t* data, size_t len, char out[65]) {
     return true;
 }
 
-// Verify leaf cert SHA-256 against hardcoded pins.
-// To compute pin: openssl x509 -in cert.der -inform der -noout -fingerprint -sha256
+// ---- X.509 DER walk to extract the SubjectPublicKeyInfo TLV ----
+// Audit 2026-11-28 #item1: the previous pin hashed the full leaf DER, so
+// every cert renewal (even with the same keypair) invalidated the pin.
+// Hashing only the SPKI survives cert rotation as long as the private
+// key stays the same, and still MITM-detects any attacker that cannot
+// present the same public key. No ASN.1 library needed — walks tag/length
+// bytes by hand so the code has zero crypt32 API dependency beyond the
+// existing CertFreeCertificateContext.
+
+static bool parse_der_length(const uint8_t* der, size_t der_len, size_t pos,
+                             size_t* out_len, size_t* out_hdr_bytes) {
+    if (pos >= der_len) return false;
+    uint8_t b = der[pos];
+    if ((b & 0x80) == 0) {
+        *out_len = b;
+        *out_hdr_bytes = 1;
+        return true;
+    }
+    size_t nbytes = b & 0x7F;
+    if (nbytes == 0 || nbytes > 4) return false;
+    if (pos + nbytes >= der_len) return false;
+    size_t L = 0;
+    for (size_t i = 0; i < nbytes; ++i) L = (L << 8) | der[pos + 1 + i];
+    *out_len = L;
+    *out_hdr_bytes = 1 + nbytes;
+    return true;
+}
+
+static bool parse_tlv(const uint8_t* der, size_t der_len, size_t pos,
+                      uint8_t* out_tag, size_t* out_content_pos,
+                      size_t* out_content_len) {
+    if (pos >= der_len) return false;
+    *out_tag = der[pos];
+    size_t content_len = 0, hdr_bytes = 0;
+    if (!parse_der_length(der, der_len, pos + 1, &content_len, &hdr_bytes))
+        return false;
+    *out_content_pos = pos + 1 + hdr_bytes;
+    *out_content_len = content_len;
+    if (*out_content_pos > der_len) return false;
+    if (*out_content_pos + content_len > der_len) return false;
+    return true;
+}
+
+static bool skip_tlv(const uint8_t* der, size_t der_len, size_t* pos) {
+    uint8_t tag; size_t cp, cl;
+    if (!parse_tlv(der, der_len, *pos, &tag, &cp, &cl)) return false;
+    *pos = cp + cl;
+    return true;
+}
+
+// Locate the SubjectPublicKeyInfo TLV (SEQUENCE) inside a DER-encoded X.509
+// certificate. On success, writes the start pointer + total TLV length of
+// SPKI (tag + length bytes + content) into out_spki/out_spki_len.
+static bool extract_spki(const uint8_t* der, size_t der_len,
+                         const uint8_t** out_spki, size_t* out_spki_len) {
+    size_t pos = 0;
+    uint8_t tag; size_t cp, cl;
+
+    // Certificate SEQUENCE
+    if (!parse_tlv(der, der_len, pos, &tag, &cp, &cl) || tag != 0x30) return false;
+    pos = cp;
+
+    // TBSCertificate SEQUENCE
+    if (!parse_tlv(der, der_len, pos, &tag, &cp, &cl) || tag != 0x30) return false;
+    size_t tbs_end = cp + cl;
+    pos = cp;
+
+    // Optional version [0] EXPLICIT (context tag 0xA0)
+    if (pos < tbs_end) {
+        if (!parse_tlv(der, der_len, pos, &tag, &cp, &cl)) return false;
+        if (tag == 0xA0) pos = cp + cl;
+    }
+
+    // serialNumber (INTEGER), signature (SEQUENCE), issuer (SEQUENCE),
+    // validity (SEQUENCE), subject (SEQUENCE)
+    if (!skip_tlv(der, der_len, &pos)) return false;
+    if (!skip_tlv(der, der_len, &pos)) return false;
+    if (!skip_tlv(der, der_len, &pos)) return false;
+    if (!skip_tlv(der, der_len, &pos)) return false;
+    if (!skip_tlv(der, der_len, &pos)) return false;
+
+    // Now pos points at subjectPublicKeyInfo. Capture the full TLV range
+    // so the hash covers the SEQUENCE tag + length bytes + content.
+    size_t spki_start = pos;
+    if (!parse_tlv(der, der_len, pos, &tag, &cp, &cl) || tag != 0x30) return false;
+    if (spki_start + (cp - spki_start) + cl > der_len) return false;
+
+    *out_spki     = der + spki_start;
+    *out_spki_len = (cp - spki_start) + cl;
+    return true;
+}
+
+// Verify leaf cert SPKI SHA-256 against hardcoded pins.
+// To compute pin:
+//   openssl x509 -pubkey -noout -in cert.pem \
+//     | openssl pkey -pubin -outform der \
+//     | openssl dgst -sha256 -binary | xxd -p -c 32
 static bool verify_cert_pin(void* hRequest) {
     cert_ctx* cert = nullptr;
     DWORD sz = sizeof(cert);
     if (!pQueryOpt(hRequest, WHTTP_OPT_CERT_CTX, &cert, &sz) || !cert)
         return false;
 
+    const uint8_t* spki_bytes = nullptr;
+    size_t spki_len = 0;
+    bool got_spki = extract_spki(cert->encoded, cert->encoded_size,
+                                 &spki_bytes, &spki_len);
+
     char hash[65]{};
-    bool ok = sha256_hex(cert->encoded, cert->encoded_size, hash);
+    bool ok = got_spki && sha256_hex(spki_bytes, spki_len, hash);
     pCertFree(cert);
     if (!ok) return false;
 
-    // Dual-pin: pin1 = live prod leaf, pin2 = provisioned standby for rotation.
-    // Must stay distinct, or the dual-pin rotation buffer is gone.
-    // pin_leaf_current — full-cert DER SHA-256 of the live prod leaf (secblind.local).
-    auto pin1 = OBF("635df9031feacc4ebb544432d22ceb5c2289960c1ac5f6a5c6a9edeb6a08fc48");
-    // pin_leaf_backup — standby cert at VPS /root/.secblind/next.crt, ready for
-    // zero-downtime rotation (integration/scripts/rotate_cert.sh). Full-cert DER
-    // SHA-256, same derivation as pin1 (verify_cert_pin hashes the full cert).
-    auto pin2 = OBF("807908a16ad35316b190fb3c6c5c1d28aa04f7d2efc8b913d6acb107bba77535");
+    // Dual-pin: pin1 = live prod leaf SPKI, pin2 = provisioned standby for
+    // rotation (VPS /home/sam/secblind/integration/nginx/cert/leaf.crt and
+    // /root/.secblind/next.crt respectively). Both are SHA-256 of the DER-
+    // encoded SubjectPublicKeyInfo — survives any cert renewal that keeps
+    // the same keypair.
+    auto pin1 = OBF("ca482960f85fe218ba5dabc13ade2485954077d24cf25d7d8d60a11314f7ab6b");
+    auto pin2 = OBF("262a88d61ae2792d36cbd2ce365790d61e2ad458c44516473291d61ed380d0e8");
 
     return strcmp(hash, pin1.c_str()) == 0
         || strcmp(hash, pin2.c_str()) == 0;
