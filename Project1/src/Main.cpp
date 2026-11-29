@@ -33,28 +33,12 @@ void scrub_payload_key() {
     for (int i = 0; i < 32; ++i) h[i] = 0;
 }
 
-[[noreturn]] static void sentinel_abort_silent() {
-    // Flush stdio + OS buffers so any diagnostic printed before the abort is
-    // not lost when stdout/stderr is a pipe or redirect (audit item #9).
-    fflush(stdout);
-    fflush(stderr);
-    using fn_GSH = HANDLE(WINAPI*)(DWORD);
-    using fn_FFB = BOOL(WINAPI*)(HANDLE);
-    using fn_TP = BOOL(WINAPI*)(HANDLE, UINT);
-    using fn_EP = void(WINAPI*)(UINT);
-    auto k32 = dynapi::get_module(dynapi::modules::KERNEL32);
-    auto pGSH = reinterpret_cast<fn_GSH>(dynapi::resolve(k32, API_HASH("GetStdHandle")));
-    auto pFFB = reinterpret_cast<fn_FFB>(dynapi::resolve(k32, API_HASH("FlushFileBuffers")));
-    if (pGSH && pFFB) {
-        pFFB(pGSH(static_cast<DWORD>(-11))); // STD_OUTPUT_HANDLE
-        pFFB(pGSH(static_cast<DWORD>(-12))); // STD_ERROR_HANDLE
-    }
-    auto pTP = reinterpret_cast<fn_TP>(dynapi::resolve(k32, API_HASH("TerminateProcess")));
-    if (pTP) pTP(reinterpret_cast<HANDLE>(-1), 0);
-    auto pEP = reinterpret_cast<fn_EP>(dynapi::resolve(k32, API_HASH("ExitProcess")));
-    if (pEP) pEP(0);
-    for (;;) {}
-}
+// Audit 2026-11-28 #6: the old local sentinel::abort_silent() centralised
+// every detection reaction in one routine (1 bp = disarm). The reaction now
+// lives in sentinel::abort_silent (see sentinel.cpp) — multiple kill
+// primitives dispatched from RDTSC entropy with a random pre-abort delay.
+// Main.cpp call sites invoke sentinel::abort_silent() directly: no local
+// wrapper remains for an attacker to pivot on.
 
 // wmain is used so the fallback target path from argv is already wide and
 // matches payload::load_and_execute's signature without a narrow->wide
@@ -163,7 +147,7 @@ int wmain(int argc, wchar_t* argv[]) {
     // attacker would also have to zero rpt before authenticate() runs.
     sentinel::report rpt{};
     if (sentinel::scan(rpt) == sentinel::action::abort_)
-        sentinel_abort_silent();
+        sentinel::abort_silent();
 
     // k=2: after the detection gate — a runtime NOP of the gate still has to
     // keep .text intact here to reproduce this sample.
@@ -305,7 +289,7 @@ int wmain(int argc, wchar_t* argv[]) {
     // tool_detect and reports trips. Aborting here keeps the monitor's
     // enforcement path on every authenticated run.
     if (!sentinel::start_monitor(crc_baseline, code_baseline))
-        sentinel_abort_silent();
+        sentinel::abort_silent();
 
     std::string payload_token = result.session.session_token;
 

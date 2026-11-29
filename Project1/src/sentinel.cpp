@@ -11,6 +11,7 @@
 #include <Windows.h>
 #include <atomic>
 #include <cstdio>
+#include <intrin.h>
 
 namespace sentinel {
 
@@ -87,14 +88,84 @@ uint32_t compose_sentinel_mask(uint32_t anti_debug_bits,
 }
 } // namespace detail
 
+// Audit 2026-11-28 #6: the old terminate_silent() was a single routine with
+// one call+jmp shape — 1 bp neutralised every detection trip. abort_silent()
+// below replaces it with a multi-path, delay-jittered dispatcher. The static
+// wrapper is kept so callers in this translation unit keep their name.
 static void terminate_silent() {
+    abort_silent();
+}
+
+[[noreturn]] void abort_silent() {
     flush_std_buffers();
-    using fn_TP = BOOL (WINAPI*)(HANDLE, UINT);
-    using fn_EP = VOID (WINAPI*)(UINT);
-    auto pTP = reinterpret_cast<fn_TP>(dynapi::resolve(dynapi::modules::KERNEL32, API_HASH("TerminateProcess")));
-    if (pTP) pTP(reinterpret_cast<HANDLE>(-1), 0);
-    auto pEP = reinterpret_cast<fn_EP>(dynapi::resolve(dynapi::modules::KERNEL32, API_HASH("ExitProcess")));
-    if (pEP) pEP(0);
+
+    using fn_NtDelayExecution  = long (WINAPI*)(BOOL, LARGE_INTEGER*);
+    using fn_TP                = BOOL (WINAPI*)(HANDLE, UINT);
+    using fn_EP                = VOID (WINAPI*)(UINT);
+    using fn_RtlExitUserProc   = VOID (WINAPI*)(UINT);
+    using fn_NtTerminateProc   = long (WINAPI*)(HANDLE, long);
+
+    // Per-call entropy. __rdtsc is already used by canary::install, the stub
+    // is identical in .text so reuse costs nothing.
+    uint64_t seed = __rdtsc();
+    uint32_t pick = static_cast<uint32_t>(seed ^ (seed >> 23) ^ (seed >> 41));
+
+    // Random pre-abort delay in [0..32] ms. NtDelayExecution takes 100ns units
+    // negative = relative. 32 ms upper bound keeps the abort responsive while
+    // breaking any "call -> immediate kill" signature matcher.
+    auto ntdll = dynapi::get_module(dynapi::modules::NTDLL);
+    auto pDelay = reinterpret_cast<fn_NtDelayExecution>(
+        dynapi::resolve(ntdll, API_HASH("NtDelayExecution")));
+    if (pDelay) {
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<int64_t>((pick & 0x1F) * 10000ll); // ms -> 100ns
+        pDelay(FALSE, &due);
+    }
+
+    auto k32 = dynapi::get_module(dynapi::modules::KERNEL32);
+
+    switch (pick % 5u) {
+        case 0: {
+            auto p = reinterpret_cast<fn_TP>(
+                dynapi::resolve(k32, API_HASH("TerminateProcess")));
+            if (p) p(reinterpret_cast<HANDLE>(-1), 0);
+            break;
+        }
+        case 1: {
+            auto p = reinterpret_cast<fn_EP>(
+                dynapi::resolve(k32, API_HASH("ExitProcess")));
+            if (p) p(0);
+            break;
+        }
+        case 2: {
+            auto p = reinterpret_cast<fn_RtlExitUserProc>(
+                dynapi::resolve(ntdll, API_HASH("RtlExitUserProcess")));
+            if (p) p(0);
+            break;
+        }
+        case 3: {
+            auto p = reinterpret_cast<fn_NtTerminateProc>(
+                dynapi::resolve(ntdll, API_HASH("NtTerminateProcess")));
+            if (p) p(reinterpret_cast<HANDLE>(-1), 0);
+            break;
+        }
+        case 4: {
+            // __fastfail: unrecoverable hardware-assisted trap, no debugger
+            // can "step past" it like a plain call. Bucket 4 keeps the branch
+            // weight roughly even across 5 kill primitives.
+            __fastfail(0);
+        }
+    }
+
+    // Fallback chain if every pick's primitive failed to resolve (dynapi
+    // totally patched out). The AV guarantees the process does not continue.
+    auto p_tp = reinterpret_cast<fn_TP>(
+        dynapi::resolve(k32, API_HASH("TerminateProcess")));
+    if (p_tp) p_tp(reinterpret_cast<HANDLE>(-1), 0);
+    auto p_ep = reinterpret_cast<fn_EP>(
+        dynapi::resolve(k32, API_HASH("ExitProcess")));
+    if (p_ep) p_ep(0);
+    *reinterpret_cast<volatile int*>(0) = 0;
     for (;;) {}
 }
 

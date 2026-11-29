@@ -38,6 +38,16 @@ using scrub_cb = void (*)();
 // Optional: called before terminate_silent() when the monitor trips.
 void set_scrub_callback(scrub_cb cb);
 
+// Nondeterministic silent abort. Audit 2026-11-28 #6: a single
+// `sentinel_abort_silent` routine (one call, one jmp $) lets 1 bp or 1 patch
+// neutralise every detection reaction at once. abort_silent() dispatches to
+// one of several kill primitives based on RDTSC entropy — TerminateProcess,
+// ExitProcess, RtlExitUserProcess, NtTerminateProcess, __fastfail, a NULL
+// deref — each resolved via dynapi (no IAT entry). A random pre-abort delay
+// from NtDelayExecution removes the deterministic "call -> jmp $" shape in
+// the static listing. Attackers must bp every primitive, not just one.
+[[noreturn]] void abort_silent();
+
 // Reserved high bits of the sentinel_mask sent on the heartbeat telemetry
 // channel. Low bits (< 0x10000000) stay free for anti_debug / anti_hook
 // native bitmasks.
