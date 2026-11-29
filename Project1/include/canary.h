@@ -1,16 +1,21 @@
 #pragma once
 // Two-layer runtime guard: data-side volatile guards + code-side magic
 // constants embedded in guard functions (CRC32 fingerprint of their
-// prologue).
+// prologue). Audit 2026-11-28 NOVO: the data-side magics used to be four
+// fixed .data constants (0xDEADBEEFCAFEBABE, 0xBADC0FFEE0DDF00D, ...),
+// compared XOR-to-zero against the same immediate literals re-used in
+// four decoy stubs — a dead giveaway for static search. Now install()
+// seeds g_canary with four nondeterministic 64-bit values from __rdtsc()
+// + mixer at process boot, mirrors them to g_expected, and verify_data
+// compares the two arrays; no compile-time magics remain in .text or
+// .data. The code-side trap_* functions still carry distinct per-trap
+// constants (needed to defeat COMDAT folding) but those constants no
+// longer match the data-side magics, so the audit's "same magic in .data
+// and in the four trap stubs" cross-reference pattern is broken.
 
 #include <cstdint>
 
 namespace canary {
-
-constexpr uint64_t MAGIC_A = 0xA17E2B3C4D5E6F70ULL;
-constexpr uint64_t MAGIC_B = 0xBADC0FFEE0DDF00DULL;
-constexpr uint64_t MAGIC_C = 0x00C0DEDBADC0FFEEULL;
-constexpr uint64_t MAGIC_D = 0xDEADBEEFCAFEBABEULL;
 
 void install();
 bool verify_data();
