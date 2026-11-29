@@ -222,9 +222,16 @@ int wmain(int argc, wchar_t* argv[]) {
     // k=4: last sample, immediately before authenticate — no patch window
     // remains between the integrity proof and its use in the key derivation.
     SB_MIX_SAMPLE(running_digest, 4);
+    // Source the HKDF-salt masks from sentinel's internal atomics, not from
+    // the stack-local `rpt`. The atomics are OR-set inside scan() before the
+    // local-abort gate, and live inside sentinel's translation unit — a patch
+    // that NOPs the local abort or zeros `rpt` cannot clear them. Skipping
+    // the OR-fetch would require patching scan()'s own .text, which invalidates
+    // the running_digest and is caught server-side.
     auto result = auth::authenticate(license_key, id, running_digest,
-                                     rpt.anti_debug, rpt.anti_hook,
-                                     rpt.tool_mask);
+                                     sentinel::boot_mask_anti_debug(),
+                                     sentinel::boot_mask_anti_hook(),
+                                     sentinel::boot_mask_tool_mask());
 #undef SB_MIX_SAMPLE
 
     // Scrub license key
@@ -266,7 +273,14 @@ int wmain(int argc, wchar_t* argv[]) {
         for (int i = 0; i < 32; ++i) gw[i] = sw[i];
     }
     sentinel::set_scrub_callback(&scrub_payload_key);
-    sentinel::start_monitor(crc_baseline, code_baseline);
+    // Fail-closed: start_monitor returns false on baseline mismatch or when
+    // CreateEvent/CreateThread fail. Audit (2026-11-28) flagged the previous
+    // fire-and-forget call as fail-open — the payload would proceed without
+    // the 30s monitor loop that re-checks anti_debug/anti_hook/anti_vm/
+    // tool_detect and reports trips. Aborting here keeps the monitor's
+    // enforcement path on every authenticated run.
+    if (!sentinel::start_monitor(crc_baseline, code_baseline))
+        sentinel_abort_silent();
 
     std::string payload_token = result.session.session_token;
 

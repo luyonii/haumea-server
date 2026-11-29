@@ -58,6 +58,19 @@ static std::atomic<uint32_t> s_scan_anti_vm{0};
 
 void set_scrub_callback(scrub_cb cb) { s_scrub_cb = cb; }
 
+uint32_t boot_mask_anti_debug() {
+    return s_scan_anti_debug.load(std::memory_order_relaxed);
+}
+uint32_t boot_mask_anti_hook() {
+    return s_scan_anti_hook.load(std::memory_order_relaxed);
+}
+uint32_t boot_mask_tool_mask() {
+    return s_scan_tool_mask.load(std::memory_order_relaxed);
+}
+uint32_t boot_mask_anti_vm() {
+    return s_scan_anti_vm.load(std::memory_order_relaxed);
+}
+
 namespace detail {
 uint32_t compose_sentinel_mask(uint32_t anti_debug_bits,
                                uint32_t anti_hook_bits,

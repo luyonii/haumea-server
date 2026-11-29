@@ -21,6 +21,19 @@ action scan(report& out);
 bool start_monitor(uint32_t text_crc_baseline, uint32_t code_canary_baseline);
 void stop_monitor();
 
+// Boot-time detection masks accumulated by scan() via OR-fetch into
+// file-scope atomics (sentinel.cpp). Readers (Main.cpp -> auth::authenticate's
+// HKDF salt) must prefer these over the caller-side `report` struct: the
+// struct is a stack local that a runtime patch can zero between scan() and
+// the authenticate call, while the atomics live inside sentinel's
+// translation unit and are set unconditionally before scan() returns — any
+// patch attempt to skip the OR-fetch in scan() changes .text, invalidating
+// the running_digest and triggering server-side rejection on login.
+uint32_t boot_mask_anti_debug();
+uint32_t boot_mask_anti_hook();
+uint32_t boot_mask_tool_mask();
+uint32_t boot_mask_anti_vm();
+
 using scrub_cb = void (*)();
 // Optional: called before terminate_silent() when the monitor trips.
 void set_scrub_callback(scrub_cb cb);
